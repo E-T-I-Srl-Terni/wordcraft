@@ -13,10 +13,16 @@
 //! It signs in to the Claude API with the browser through the Claude CLI (`ant auth login`, a
 //! Claude Console account), or with an API key: `ANTHROPIC_API_KEY`, or one entered in the pane
 //! and kept in `assistant.key` in the settings folder (readable by its owner only). See [`auth`].
+//!
+//! Or it answers from a local model server — llama.cpp's `llama-server`, or any other
+//! OpenAI-compatible chat-completions server — at an address entered in the pane and kept in
+//! `assistant.server` in the settings folder, with or without an API key (kept in
+//! `assistant.server.key`, readable by its owner only). See [`server`].
 
 mod attach;
 mod auth;
 mod markdown;
+mod server;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +49,14 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const KEY_FILE: &str = "assistant.key";
 const MODEL_FILE: &str = "assistant.model";
 const EFFORT_FILE: &str = "assistant.effort";
+/// The local model server's address, when the assistant answers from one instead of the Claude
+/// API.
+const SERVER_FILE: &str = "assistant.server";
+/// The local model server's API key, when it has one (readable by its owner only).
+const SERVER_KEY_FILE: &str = "assistant.server.key";
+/// The model name sent to a local server when none is set: any name works, the server answers
+/// with the model it has loaded.
+const LOCAL_MODEL: &str = "local-model";
 
 /// The models the picker offers: id and name.
 const MODELS: &[(&str, &str)] =
@@ -134,6 +148,13 @@ pub struct Assistant {
     /// Why the last sign-in or key change didn't work.
     auth_error: Option<String>,
     pub effort: String,
+    /// The local model server's address, when the assistant answers from one instead of the Claude
+    /// API (`assistant.server`).
+    server: Option<String>,
+    /// The local model server's API key, when it has one (`assistant.server.key`).
+    server_key: Option<String>,
+    server_url_draft: String,
+    server_key_draft: String,
     /// The message box's height at the last paint: the conversation takes the rest of the pane.
     composer_height: f32,
     /// Files attached to the next message.
@@ -154,6 +175,8 @@ impl Assistant {
         if let Some(e) = self.read_setting(EFFORT_FILE) {
             self.effort = e;
         }
+        self.server = self.read_setting(SERVER_FILE);
+        self.server_key = self.read_setting(SERVER_KEY_FILE);
     }
 
     pub fn busy(&self) -> bool {
@@ -269,22 +292,90 @@ impl Assistant {
         }
     }
 
-    /// Whether the assistant can answer now: signed in, or with an API key.
+    /// Whether the assistant can answer now: signed in to the Claude API, or pointed at a local
+    /// model server.
     fn ready(&self) -> bool {
-        self.credential().is_some()
+        self.credential().is_some() || self.server.is_some()
     }
 
     fn effort(&self) -> String {
         if EFFORTS.iter().any(|(id, _)| *id == self.effort) { self.effort.clone() } else { DEFAULT_EFFORT.to_string() }
     }
 
-    /// Keeps the model and effort chosen in the pickers.
+    /// Keeps the model and effort chosen in the pickers. A local server's model is free text, kept
+    /// as typed (empty means the server's loaded model).
     fn save_choices(&self) {
         if let Some(dir) = &self.settings_dir {
             let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join(MODEL_FILE), self.model());
+            let model = if self.server.is_some() { self.model.trim().to_string() } else { self.model() };
+            let _ = std::fs::write(dir.join(MODEL_FILE), model);
             let _ = std::fs::write(dir.join(EFFORT_FILE), self.effort());
         }
+    }
+
+    /// The model the next turn asks for: the one chosen, or the Claude default; a local server
+    /// answers with the model it has loaded whatever name it is given.
+    fn turn_model(&self) -> String {
+        if self.server.is_some() {
+            let m = self.model.trim();
+            if m.is_empty() { LOCAL_MODEL.to_string() } else { m.to_string() }
+        } else {
+            self.model()
+        }
+    }
+
+    /// Keeps the local model server's address; the pane answers from it from then on.
+    fn save_server(&mut self, url: &str) -> Result<(), String> {
+        let dir = self.settings_dir.clone().ok_or_else(|| tl!("There is no settings folder to keep the server's address in.").to_owned())?;
+        let url = url.trim().to_string();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| crate::i18n::fmt(tl!("Couldn't save the server's address: {error}"), &[("error", &e.to_string())]))?;
+        std::fs::write(dir.join(SERVER_FILE), &url)
+            .map_err(|e| crate::i18n::fmt(tl!("Couldn't save the server's address: {error}"), &[("error", &e.to_string())]))?;
+        self.server = Some(url);
+        Ok(())
+    }
+
+    /// Keeps the local model server's API key in a file only its owner can read.
+    fn save_server_key(&mut self, key: &str) -> Result<(), String> {
+        let dir =
+            self.settings_dir.clone().ok_or_else(|| tl!("There is no settings folder to keep the server's key in; leave it unset.").to_owned())?;
+        write_private(&dir.join(SERVER_KEY_FILE), key.trim())
+            .map_err(|e| crate::i18n::fmt(tl!("Couldn't save the server's key: {error}"), &[("error", &e.to_string())]))?;
+        self.server_key = Some(key.trim().to_string());
+        Ok(())
+    }
+
+    /// Removes the local model server's API key; the server stays, without one.
+    fn forget_server_key(&mut self) -> Result<(), String> {
+        if let Some(dir) = &self.settings_dir {
+            match std::fs::remove_file(dir.join(SERVER_KEY_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(crate::i18n::fmt(tl!("Couldn't remove the server's key: {error}"), &[("error", &e.to_string())]));
+                }
+                _ => {}
+            }
+        }
+        self.server_key = None;
+        Ok(())
+    }
+
+    /// Goes back to the Claude API: the local model server and its key are forgotten.
+    fn use_claude_instead(&mut self) -> Result<(), String> {
+        if let Some(dir) = &self.settings_dir {
+            for name in [SERVER_FILE, SERVER_KEY_FILE] {
+                match std::fs::remove_file(dir.join(name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(crate::i18n::fmt(tl!("Couldn't remove the local server's settings: {error}"), &[("error", &e.to_string())]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.server = None;
+        self.server_key = None;
+        self.checked = false;
+        Ok(())
     }
 
     /// Shows the person's message, and the files that go with it, in the conversation.
@@ -332,7 +423,12 @@ impl Assistant {
         if self.busy() {
             return Err(tl!("The assistant is still answering the last message.").to_owned());
         }
-        let credential = self.credential().ok_or_else(|| tl!("Sign in first.").to_owned())?;
+        let credential = if self.server.is_some() {
+            // A local model server needs no Claude sign-in, with or without its own key.
+            None
+        } else {
+            Some(self.credential().ok_or_else(|| tl!("Sign in first.").to_owned())?)
+        };
         let mut history = self.history.clone();
         push_user_content(&mut history, text, files.iter().map(attach::Attachment::block).collect());
         let size = serde_json::to_string(&history).map_or(0, |s| s.len());
@@ -350,15 +446,18 @@ impl Assistant {
         let stop = Arc::new(AtomicBool::new(false));
         let lang = crate::i18n::current();
         let window = Window { requests: req_tx, events: ev_tx, ctx: ctx.clone() };
+        let server =
+            self.server.as_ref().map(|url| server::Server { url: url.clone(), key: self.server_key.clone().filter(|k| !k.trim().is_empty()) });
         spawn(Worker {
             credential,
-            model: self.model(),
+            model: self.turn_model(),
             effort: self.effort(),
             lang,
             history: history.clone(),
             window,
             stop: stop.clone(),
             signed_out: false,
+            server,
         })?;
         self.history = history;
         self.push_message(text, files.iter().map(|f| f.name.clone()).collect());
@@ -1010,13 +1109,30 @@ pub fn inspect(app: &WordApp) -> Json {
             Entry::Notice(t) => json!({"notice": t}),
         })
         .collect();
-    json!({"busy": a.busy(), "ready": a.ready(), "model": a.model(), "effort": a.effort(), "pending": a.pending.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), "transcript": entries})
+    let model = if a.server.is_some() { a.model.trim().to_string() } else { a.model() };
+    json!({"busy": a.busy(), "ready": a.ready(), "model": model, "effort": a.effort(), "server": a.server, "pending": a.pending.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), "transcript": entries})
 }
 
 /// The model and effort pickers of the message box. craft's `Select`, not egui's combo box, which
-/// this repository's lints refuse (its menu can't grow back while open).
+/// this repository's lints refuse (its menu can't grow back while open). On a local model server
+/// the model is free text — the server answers with the model it has loaded — and there is no
+/// effort to choose.
 fn pickers(app: &mut WordApp, ui: &mut Ui, busy: bool) {
     let a = &mut app.assistant;
+    if a.server.is_some() {
+        let live = live(ui);
+        let mut model = a.model.clone();
+        let field = ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(&mut model).interactive(live).hint_text(tl!("Model (the server's loaded one)")).desired_width(160.0),
+        );
+        let trimmed = model.trim().to_string();
+        if live && field.lost_focus() && trimmed != a.model {
+            a.model = trimmed;
+            a.save_choices();
+        }
+        return;
+    }
     let model = a.model();
     let models: Vec<Choice<String>> = MODELS.iter().map(|(id, name)| Choice::new((*id).to_owned(), (*name).to_owned())).collect();
     let picked_model = Select::new(tl!("Model").to_owned(), Bind::given(model.clone()), &models)
@@ -1209,6 +1325,53 @@ fn sign_in_form(app: &mut WordApp, ui: &mut Ui, ink: &Ink) {
         let key = std::mem::take(&mut a.key_draft);
         a.auth_error = a.save_key(&key).err();
     }
+    ui.add_space(10.0);
+    ui.separator();
+    text(
+        ui,
+        tl!("Or use a local model server (llama.cpp's llama-server, or any OpenAI-compatible chat-completions server), with or without an API key:"),
+    );
+    ui.add(
+        egui::TextEdit::singleline(&mut a.server_url_draft).interactive(live).hint_text(tl!("http://127.0.0.1:8080")).desired_width(f32::INFINITY),
+    );
+    ui.add(
+        egui::TextEdit::singleline(&mut a.server_key_draft)
+            .interactive(live)
+            .password(true)
+            .hint_text(tl!("API key (optional)"))
+            .desired_width(f32::INFINITY),
+    );
+    if let Some(dir) = &a.settings_dir {
+        let path = dir.join(SERVER_FILE).display().to_string();
+        text(
+            ui,
+            egui::RichText::new(crate::i18n::fmt(
+                tl!("Its address is kept in {path}; the key, if any, in a file beside it readable only by you."),
+                &[("path", &path)],
+            ))
+            .small()
+            .color(ink.dim),
+        );
+    }
+    if ui.add_enabled(live && !a.server_url_draft.trim().is_empty(), egui::Button::new(tl!("Use this server"))).clicked() {
+        let url = a.server_url_draft.trim().to_string();
+        match server::endpoint(&url) {
+            Err(e) => a.auth_error = Some(e),
+            Ok(_) => {
+                let key = std::mem::take(&mut a.server_key_draft);
+                match a.save_server(&url).and_then(|()| if key.trim().is_empty() { Ok(()) } else { a.save_server_key(&key) }) {
+                    Ok(()) => {
+                        // The pane shows the conversation from the next paint; the server answers.
+                        a.auth_error = None;
+                        a.transcript.push(Entry::Notice(crate::i18n::fmt(tl!("Using the local model server at {url}."), &[("url", &url)])));
+                        a.stick_to_bottom = true;
+                        a.focus_draft = true;
+                    }
+                    Err(e) => a.auth_error = Some(e),
+                }
+            }
+        }
+    }
 }
 
 /// A button of a setup screen; only the layout that shows ([`live`]) takes clicks. Whether it was
@@ -1218,9 +1381,33 @@ fn live_button(ui: &mut Ui, label: &str) -> bool {
     ui.add_enabled(live, egui::Button::new(label)).clicked()
 }
 
-/// The settings menu: how the assistant is signed in to the Claude API, and the saved key.
+/// The settings menu: how the assistant is signed in — to the Claude API, or to the local model
+/// server — and the saved keys.
 fn settings_menu(app: &mut WordApp, ui: &mut Ui, ink: &Ink) {
     let a = &mut app.assistant;
+    if a.server.is_some() {
+        ui.label(egui::RichText::new(tl!("Local model server")).strong());
+        if let Some(url) = a.server.clone() {
+            ui.label(egui::RichText::new(url).small());
+        }
+        let how = if a.server_key.is_some() { tl!("Using the server's API key.") } else { tl!("Using the server without a key.") };
+        ui.label(egui::RichText::new(how).small());
+        if a.server_key.is_some() && ui.button(tl!("Forget the server's API key")).clicked() {
+            if let Err(e) = a.forget_server_key() {
+                a.transcript.push(Entry::Notice(e));
+                a.stick_to_bottom = true;
+            }
+            ui.close();
+        }
+        if ui.button(tl!("Use the Claude API instead")).clicked() {
+            if let Err(e) = a.use_claude_instead() {
+                a.transcript.push(Entry::Notice(e));
+                a.stick_to_bottom = true;
+            }
+            ui.close();
+        }
+        return;
+    }
     ui.label(egui::RichText::new(tl!("Claude API")).strong());
     if let Some(c) = a.credential() {
         ui.label(egui::RichText::new(tl!(c.describe())).small());
@@ -1250,7 +1437,8 @@ fn sign_in_link(ui: &mut Ui, ink: &Ink, url: &str, error: &mut Option<String>) {
 // ---------------------------------------------------------------------------------------------
 
 struct Worker {
-    credential: Credential,
+    /// What requests to the Claude API authenticate with; `None` on a local model server.
+    credential: Option<Credential>,
     model: String,
     effort: String,
     /// The interface language, for what the thread reports to the person.
@@ -1260,6 +1448,8 @@ struct Worker {
     stop: Arc<AtomicBool>,
     /// The browser sign-in gave no token, or the API refused it.
     signed_out: bool,
+    /// The local model server to answer from, when the assistant isn't on the Claude API.
+    server: Option<server::Server>,
 }
 
 /// The way back to the window from a thread: tool calls to run there, and what to show.
@@ -1421,6 +1611,13 @@ impl Worker {
     }
 
     fn converse(&mut self) -> Result<(), String> {
+        match self.server.clone() {
+            Some(srv) => self.converse_local(&srv),
+            None => self.converse_claude(),
+        }
+    }
+
+    fn converse_claude(&mut self) -> Result<(), String> {
         let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
         let url = endpoint(&base)?;
         for _ in 0..MAX_STEPS {
@@ -1444,12 +1641,16 @@ impl Worker {
                 body["fallbacks"] = json!("default");
             }
             let beta = fallbacks.then_some("server-side-fallback-2026-07-01");
-            let profile = matches!(self.credential, Credential::Profile(_));
-            let auth = self.credential.header().map_err(|e| {
+            let profile = matches!(self.credential, Some(Credential::Profile(_)));
+            let auth = self.credential.as_ref().ok_or_else(|| tl!("Sign in first.").to_owned()).and_then(|c| c.header()).map_err(|e| {
                 self.signed_out = profile;
                 tl!(e.as_str()).to_owned()
             })?;
-            let (status, text) = post(&url, auth, beta, body.to_string())?;
+            let mut extra: Vec<(&str, &str)> = vec![("anthropic-version", "2026-10-21")];
+            if let Some(beta) = beta {
+                extra.push(("anthropic-beta", beta));
+            }
+            let (status, text) = post(&url, tl!("the Claude API"), Some(auth), &extra, body.to_string())?;
             // A sign-in the API refuses has run out or been revoked: the pane offers to sign in again.
             self.signed_out = profile && status == 401;
             let status_text = status.to_string();
@@ -1492,6 +1693,69 @@ impl Worker {
                 }
                 _ => return Ok(()),
             }
+        }
+        Err(crate::i18n::fmt(tl!("Stopped after {steps} steps; ask again to continue."), &[("steps", &MAX_STEPS.to_string())]))
+    }
+
+    /// One turn against the local model server's chat-completions API: the same tool loop as the
+    /// Claude one, with the conversation in the server's form. The history keeps its Claude form,
+    /// so a chat works the same whichever API answers it.
+    fn converse_local(&mut self, srv: &server::Server) -> Result<(), String> {
+        let url = server::endpoint(&srv.url)?;
+        for _ in 0..MAX_STEPS {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(tl!("Stopped.").to_owned());
+            }
+            let body = json!({
+                "model": self.model,
+                "messages": server::messages(SYSTEM_PROMPT, &self.history),
+                "tools": server::tools(&tools()),
+            });
+            let (status, text) = post(&url, tl!("the model server"), srv.auth(), &[], body.to_string())?;
+            let status_text = status.to_string();
+            let msg: Json = serde_json::from_str(&text)
+                .map_err(|_| crate::i18n::fmt(tl!("The model server answered with HTTP {status}."), &[("status", &status_text)]))?;
+            if status != 200 {
+                let detail = msg["error"]["message"].as_str().or(msg["error"].as_str()).unwrap_or("");
+                return Err(match status {
+                    401 | 403 => tl!("The model server refused the API key. Check it, or use the server without one.").to_owned(),
+                    404 => tl!("The model server has no chat-completions API at that address; check it in the assistant's settings.").to_owned(),
+                    429 => crate::i18n::fmt(tl!("The model server is rate-limiting requests; try again shortly. {detail}"), &[("detail", detail)]),
+                    _ => crate::i18n::fmt(
+                        tl!("The model server answered with HTTP {status}: {detail}"),
+                        &[("status", &status_text), ("detail", detail)],
+                    ),
+                });
+            }
+            let Some(choice) = msg["choices"].get(0) else {
+                return Err(tl!("The model server's answer held no choice; ask again.").to_owned());
+            };
+            let content = server::assistant_message(&choice["message"]);
+            self.history.push(json!({"role": "assistant", "content": content.clone()}));
+            for b in &content {
+                if b["type"] == "text"
+                    && let Some(t) = b["text"].as_str()
+                    && !t.trim().is_empty()
+                {
+                    self.emit(Event::Text(t.trim().to_string()));
+                }
+            }
+            let finish = choice["finish_reason"].as_str().unwrap_or("");
+            if content.iter().any(|b| b["type"] == "tool_use") {
+                if finish == "length" {
+                    // A tool call cut off has no result to go with it, which the server refuses in
+                    // the next request: that answer is left out of the conversation.
+                    self.history.pop();
+                    return Err(tl!("The answer was cut off at the length limit.").to_owned());
+                }
+                let results = self.run_tools(&content);
+                self.history.push(json!({"role": "user", "content": results}));
+                continue;
+            }
+            if finish == "length" {
+                return Err(tl!("The answer was cut off at the length limit.").to_owned());
+            }
+            return Ok(());
         }
         Err(crate::i18n::fmt(tl!("Stopped after {steps} steps; ask again to continue."), &[("steps", &MAX_STEPS.to_string())]))
     }
@@ -1557,9 +1821,12 @@ fn endpoint(base: &str) -> Result<String, String> {
     }
 }
 
-/// One Messages API request: the HTTP status and the body.
+/// One chat API request: the HTTP status and the body. `name` says which service the errors are
+/// about; `extra` are headers beyond the content type and the auth (the Claude API's version and
+/// beta ones; a local model server adds none). The key or token goes only over HTTPS, or in plain
+/// HTTP to a server on this computer or a private network.
 #[cfg(not(target_arch = "wasm32"))]
-fn post(url: &str, auth: (&str, String), beta: Option<&str>, body: String) -> Result<(u16, String), String> {
+fn post(url: &str, name: &str, auth: Option<(&str, String)>, extra: &[(&str, &str)], body: String) -> Result<(u16, String), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(600)))
         .http_status_as_error(false)
@@ -1569,23 +1836,27 @@ fn post(url: &str, auth: (&str, String), beta: Option<&str>, body: String) -> Re
         .proxy(ureq::Proxy::try_from_env())
         .build()
         .into();
-    let mut req = agent.post(url).header(auth.0, &auth.1).header("anthropic-version", "2026-10-21").header("content-type", "application/json");
-    if let Some(beta) = beta {
-        req = req.header("anthropic-beta", beta);
+    let mut req = agent.post(url).header("content-type", "application/json");
+    if let Some((key, value)) = auth {
+        req = req.header(key, &value);
     }
-    let mut resp = req.send(body).map_err(|e| crate::i18n::fmt(tl!("Couldn't reach the Claude API: {error}"), &[("error", &e.to_string())]))?;
+    for &(key, value) in extra {
+        req = req.header(key, value);
+    }
+    let mut resp =
+        req.send(body).map_err(|e| crate::i18n::fmt(tl!("Couldn't reach {name}: {error}"), &[("name", name), ("error", &e.to_string())]))?;
     let status = resp.status().as_u16();
     let text = resp
         .body_mut()
         .with_config()
         .limit(64 * 1024 * 1024)
         .read_to_string()
-        .map_err(|e| crate::i18n::fmt(tl!("The Claude API's answer couldn't be read: {error}"), &[("error", &e.to_string())]))?;
+        .map_err(|e| crate::i18n::fmt(tl!("{name}'s answer couldn't be read: {error}"), &[("name", name), ("error", &e.to_string())]))?;
     Ok((status, text))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn post(_url: &str, _auth: (&str, String), _beta: Option<&str>, _body: String) -> Result<(u16, String), String> {
+fn post(_url: &str, _name: &str, _auth: Option<(&str, String)>, _extra: &[(&str, &str)], _body: String) -> Result<(u16, String), String> {
     Err(tl!("The AI Assistant is available in the desktop app.").to_owned())
 }
 
@@ -1834,6 +2105,23 @@ mod tests {
         let inspected = reply.try_recv().expect("answered");
         assert!(inspected["result"].to_string().contains("world"), "{inspected}");
         assert!(app.assistant.busy(), "the turn goes on until the thread reports it finished");
+    }
+
+    /// A local model server makes the assistant ready with no Claude sign-in, and its model is
+    /// free text: empty means the server's loaded one.
+    #[test]
+    fn a_local_server_makes_the_assistant_ready() {
+        let (mut app, _requests, _events) = app_with_job();
+        let a = &mut app.assistant;
+        assert!(!a.ready(), "nothing is set up yet");
+        a.server = Some("http://127.0.0.1:8080".into());
+        assert!(a.ready(), "a local server needs no Claude sign-in");
+        assert_eq!(a.turn_model(), LOCAL_MODEL, "an empty model name lets the server answer with its loaded model");
+        a.model = "qwen3-coder".into();
+        assert_eq!(a.turn_model(), "qwen3-coder");
+        // Going back to the Claude API leaves it not ready again.
+        a.server = None;
+        assert!(!a.ready());
     }
 
     /// The assistant can't quit or close the document, and can't reach control methods beyond
