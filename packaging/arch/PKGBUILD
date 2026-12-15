@@ -1,0 +1,72 @@
+# Maintainer: E-T-I Srl Terni <tiziano@eti-terni.it>
+# Arch package for the WordCraft fork at https://github.com/E-T-I-Srl-Terni/wordcraft.
+# The upstream packaging (packaging/linux) has no PKGBUILD; this one follows its .deb/.rpm
+# recipe: the same binaries, desktop file, MIME types, AppStream metadata and icons.
+#
+# Build:  makepkg -si   (or: makepkg -f && sudo pacman -U wordcraft-*.pkg.tar.zst)
+
+pkgname=wordcraft
+# The version lives in [workspace.package] of the root Cargo.toml (see `cargo xtask version`).
+pkgver=0.21.0
+pkgrel=1
+pkgdesc="Open-source, native word processor that works the way Word users expect"
+arch=('x86_64')
+url="https://github.com/E-T-I-Srl-Terni/wordcraft"
+license=('MIT' 'Apache-2.0')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'vulkan-icd-loader')
+optdepends=(
+    'wayland: native Wayland windowing (the default when a compositor runs)'
+    'libx11: X11 fallback when no Wayland compositor runs'
+    'mesa: Vulkan and EGL drivers for the renderer'
+    'xdg-desktop-portal: open and save file dialogs'
+    'espeak-ng: Read Aloud'
+    'cups: printing'
+    'hicolor-icon-theme: the application icon in desktop menus'
+)
+makedepends=('cargo' 'git')
+# The git sources and cargo's git dependencies are taken as they are.
+source=("$pkgname::git+$url.git#branch=main")
+b2sums=('SKIP')
+
+build() {
+    cd "$srcdir/$pkgname"
+    # The build bakes the commit and date into the binaries (crates/engine/src/build_info.rs),
+    # as packaging/env.sh does for the other formats.
+    export WORDCRAFT_BUILD_SHA="$(git rev-parse HEAD)"
+    export WORDCRAFT_BUILD_DATE="$(date -u +%Y-%m-%d)"
+    cargo build --release --locked -p wordcraft -p wordcraft-cli
+}
+
+package() {
+    cd "$srcdir/$pkgname"
+    local app_id=ai.storyteller.wordcraft
+
+    install -Dm755 -T target/release/wordcraft "$pkgdir/usr/bin/wordcraft"
+    install -Dm755 -T target/release/wordcraft-cli "$pkgdir/usr/bin/wordcraft-cli"
+
+    install -Dm644 packaging/linux/$app_id.desktop "$pkgdir/usr/share/applications/$app_id.desktop"
+    install -Dm644 packaging/linux/$app_id.mime.xml "$pkgdir/usr/share/mime/packages/$app_id.xml"
+    sed -e "s/@VERSION@/$pkgver/g" -e "s/@DATE@/$(date -u +%Y-%m-%d)/" \
+        packaging/linux/$app_id.metainfo.xml.in >"$srcdir/$app_id.metainfo.xml"
+    install -Dm644 "$srcdir/$app_id.metainfo.xml" "$pkgdir/usr/share/metainfo/$app_id.metainfo.xml"
+    cp -R assets/app-icon/hicolor "$pkgdir/usr/share/icons/"
+
+    # Licences and credits, as packaging/env.sh's copy_docs does.
+    install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+    install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+    install -Dm644 -T README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 -T NOTICE "$pkgdir/usr/share/doc/$pkgname/NOTICE"
+    install -Dm644 -T ATTRIBUTION.md "$pkgdir/usr/share/doc/$pkgname/ATTRIBUTION.md"
+}
+
+# The caches the desktop, MIME and icon files land in, refreshed where the tools are there.
+_caches() {
+    command -v update-desktop-database >/dev/null && update-desktop-database -q usr/share/applications
+    command -v update-mime-database >/dev/null && update-mime-database -q usr/share/mime
+    command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q usr/share/icons/hicolor
+    return 0
+}
+
+post_install() { _caches; }
+post_upgrade() { _caches; }
+post_remove() { _caches; }
