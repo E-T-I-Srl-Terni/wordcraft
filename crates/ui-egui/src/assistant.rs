@@ -568,6 +568,8 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
             Event::Action { label, ok } => app.assistant.transcript.push(Entry::Action { label, ok }),
             Event::Finished { history, error, signed_out } => {
                 app.assistant.history = history;
+                // Told on the desktop too, for the person who is not looking at the window.
+                notify_finished(error.as_deref(), &app.assistant.history);
                 if let Some(e) = error {
                     crate::announce::say(app, e.clone());
                     app.assistant.transcript.push(Entry::Notice(e));
@@ -587,6 +589,29 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
     if !finished {
         app.assistant.job = Some(job);
     }
+}
+
+/// The last thing the assistant said in the conversation, if it said anything.
+fn last_answer(history: &[Json]) -> Option<&str> {
+    history.iter().rev().find_map(|m| {
+        (m["role"] == "assistant").then(|| m["content"].as_array()?.iter().rev().find(|b| b["type"] == "text")?.get("text").and_then(Json::as_str))?
+    })
+}
+
+/// What the desktop notification says when a turn ends: why it failed, or the first line of the
+/// answer it gave.
+fn finished_body(error: Option<&str>, history: &[Json]) -> String {
+    match error {
+        Some(e) => first_line(e),
+        None => last_answer(history).map(first_line).unwrap_or_else(|| tl!("Finished.").to_owned()),
+    }
+}
+
+/// Tells the person on the desktop that the turn ended. Nothing on platforms without a desktop
+/// notification here ([`crate::notify`]); the conversation and the live-region announcement are
+/// the same everywhere.
+fn notify_finished(error: Option<&str>, history: &[Json]) {
+    crate::notify::desktop(tl!("AI Assistant"), &finished_body(error, history));
 }
 
 /// One tool call from the model, run like an agent's request: confined to the agent folders,
@@ -2122,6 +2147,26 @@ mod tests {
         // Going back to the Claude API leaves it not ready again.
         a.server = None;
         assert!(!a.ready());
+    }
+
+    /// The desktop notice says why a failed turn failed, or the first line of the answer a
+    /// finished turn gave, and says it finished when there was nothing to say.
+    #[test]
+    fn the_finished_notice_says_what_happened() {
+        let history = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "run_command", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "First line.\nSecond line."}]}),
+        ];
+        assert_eq!(last_answer(&history), Some("First line.\nSecond line."));
+        assert_eq!(finished_body(None, &history), "First line.");
+        assert_eq!(
+            finished_body(Some("The Claude API refused the sign-in or key.\nTry again."), &history),
+            "The Claude API refused the sign-in or key."
+        );
+        assert_eq!(finished_body(None, &[]), tl!("Finished."));
+        assert!(last_answer(&[json!({"role": "user", "content": "hi"})]).is_none());
     }
 
     /// The assistant can't quit or close the document, and can't reach control methods beyond
