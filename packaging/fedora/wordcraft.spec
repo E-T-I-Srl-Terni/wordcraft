@@ -29,6 +29,7 @@ Requires:       libxkbcommon
 Requires:       (vulkan-loader or mesa-libEGL)
 
 BuildRequires:  cargo
+BuildRequires:  gcc-c++
 BuildRequires:  git
 
 %description
