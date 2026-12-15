@@ -1,6 +1,6 @@
 use super::{
     Block, Blocks, CmdError, CmdResult, Document, InlineObject, Paragraph, Part, PartKind, SectionProps, SectionStart, Session, StoryRef, Value,
-    json, p, para_block,
+    field_words, json, p, para_block,
 };
 
 pub(super) fn step(s: &mut Session, d: i64) -> CmdResult {
@@ -23,7 +23,10 @@ pub(super) fn merge_fields(doc: &Document) -> Vec<String> {
         if let Some(p) = doc.para(story, &path) {
             for o in &p.objects {
                 if let InlineObject::Field { instr, .. } = o
-                    && let Some(name) = mergefield_name(instr)
+                    && let Some(name) = mergefield_name(instr).or_else(|| match keyword(instr).as_str() {
+                        "IF" | "NEXTIF" | "SKIPIF" => rule_field(instr),
+                        _ => None,
+                    })
                     && !v.contains(&name)
                 {
                     v.push(name);
@@ -41,9 +44,7 @@ pub(super) fn mergefield_name(instr: &str) -> Option<String> {
     if !kind.eq_ignore_ascii_case("MERGEFIELD") {
         return None;
     }
-    let rest = rest.trim();
-    let name = if let Some(r) = rest.strip_prefix('"') { r.split('"').next().unwrap_or("") } else { rest.split_whitespace().next().unwrap_or("") };
-    Some(name.to_string())
+    Some(field_words(rest).into_iter().next().map(|(name, _)| name).unwrap_or_default())
 }
 
 /// Which columns hold address parts.
@@ -62,8 +63,18 @@ pub(super) fn address_map(headers: &[String]) -> Value {
     })
 }
 
+pub(super) fn field_column(headers: &[String], field: &str) -> Option<usize> {
+    headers.iter().position(|header| header.eq_ignore_ascii_case(field)).or_else(|| {
+        // Word-authored fields can use underscores where the recipient header has spaces.
+        let normalize = |byte: u8| if byte == b' ' { b'_' } else { byte.to_ascii_lowercase() };
+        let mut matches = headers.iter().enumerate().filter(|(_, header)| header.bytes().map(normalize).eq(field.bytes().map(normalize)));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    })
+}
+
 fn value(s: &Session, row: usize, field: &str) -> String {
-    let Some(i) = s.merge.headers.iter().position(|h| h.eq_ignore_ascii_case(field)) else { return String::new() };
+    let Some(i) = field_column(&s.merge.headers, field) else { return String::new() };
     s.merge.rows.get(row).and_then(|r| r.get(i)).cloned().unwrap_or_default()
 }
 
@@ -103,17 +114,21 @@ fn rule_field(t: &str) -> Option<String> {
 
 /// Comparison of a rule condition `{ MERGEFIELD X } op "value" …` (IF, SKIPIF, NEXTIF) for
 /// `row`: whether it holds, and the quoted texts after the value (IF's true / false text).
-fn condition<'a>(s: &Session, t: &'a str, row: usize) -> (bool, Vec<&'a str>) {
+fn condition(s: &Session, t: &str, row: usize) -> (bool, Vec<String>) {
     let field = rule_field(t).unwrap_or_default();
     let rest = t.split_once('}').map(|(_, r)| r).unwrap_or("");
     let op: String = rest.trim_start().chars().take_while(|c| matches!(c, '<'..='>')).collect();
-    let mut quoted = rest.split('"').skip(1).step_by(2);
-    let cmp = quoted.next().unwrap_or("");
-    let v = value(s, row, &field);
+    // The value can be bare (e.g. >= 18). Consume it before looking for quoted branches.
+    let operands = rest.trim_start().strip_prefix(&op).unwrap_or_default();
+    let mut words = field_words(operands).into_iter();
+    let cmp = words.next().map(|(w, _)| w).unwrap_or_default();
+    let texts = words.filter(|(_, q)| *q).map(|(w, _)| w);
+    let tested = t.split_once('{').and_then(|(_, r)| r.split('}').next()).unwrap_or("");
+    let v = wordcraft_layout::fields::apply_case_switch(tested, value(s, row, &field));
     // Numbers compare as numbers (Word: "7" = "7.0"), everything else as text.
     let ord = match (v.trim().parse::<f64>(), cmp.trim().parse::<f64>()) {
         (Ok(a), Ok(b)) => a.partial_cmp(&b),
-        _ => Some(v.as_str().cmp(cmp)),
+        _ => Some(v.as_str().cmp(cmp.as_str())),
     };
     use std::cmp::Ordering::{Equal, Greater, Less};
     let holds = match op.as_str() {
@@ -124,7 +139,7 @@ fn condition<'a>(s: &Session, t: &'a str, row: usize) -> (bool, Vec<&'a str>) {
         ">=" => matches!(ord, Some(Greater | Equal)),
         _ => ord == Some(Equal),
     };
-    (holds, quoted.collect())
+    (holds, texts.collect())
 }
 
 /// The first word of a field instruction, upper-cased.
@@ -136,7 +151,7 @@ fn keyword(instr: &str) -> String {
 fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
     let t = instr.trim();
     if let Some(n) = mergefield_name(t) {
-        return Some(Act::Text(value(s, row, &n)));
+        return Some(Act::Text(wordcraft_layout::fields::apply_case_switch(t, value(s, row, &n))));
     }
     Some(match keyword(t).as_str() {
         "ADDRESSBLOCK" => Act::Text(address_block(s, row)),
@@ -149,7 +164,7 @@ fn act(s: &Session, instr: &str, row: usize) -> Option<Act> {
         // IF { MERGEFIELD X } = "v" "then" "else" (an IF on other fields isn't ours to touch).
         "IF" if rule_field(t).is_some() => {
             let (holds, texts) = condition(s, t, row);
-            Act::Text(texts.get(if holds { 0 } else { 1 }).copied().unwrap_or("").to_string())
+            Act::Text(texts.get(if holds { 0 } else { 1 }).cloned().unwrap_or_default())
         }
         _ => return None,
     })
@@ -232,11 +247,15 @@ pub fn refresh(s: &mut Session) {
 /// all or current, or `from` and `to` by record number. A range with none is an error.
 pub fn merge_range(s: &Session, v: &Value) -> Result<(usize, usize), CmdError> {
     let n = s.merge.rows.len();
-    let (from, to) = match p::str(v, "records").map(str::trim) {
+    let given = |key: &str| v.get(key).filter(|x| !x.is_null());
+    let bound = |key: &str, default: usize| -> Result<usize, CmdError> {
+        let Some(value) = given(key) else { return Ok(default) };
+        let number = value.as_u64().filter(|&x| x > 0).ok_or_else(|| CmdError::Params(format!("`{key}` must be a positive record number")))?;
+        Ok(usize::try_from(number).unwrap_or(usize::MAX))
+    };
+    let (from, to) = match given("records").map(|x| x.as_str().unwrap_or_default().trim()) {
         Some("current") => (s.merge.record.min(n.saturating_sub(1)), s.merge.record.saturating_add(1).min(n)),
-        None | Some("all") => {
-            ((p::u64(v, "from").unwrap_or(1).max(1) as usize).saturating_sub(1), (p::u64(v, "to").unwrap_or(n as u64).min(n as u64)) as usize)
-        }
+        None | Some("all") => (bound("from", 1)?.saturating_sub(1), bound("to", n)?.min(n)),
         Some(_) => return Err(CmdError::Params("`records` must be all or current".into())),
     };
     if from >= to {
