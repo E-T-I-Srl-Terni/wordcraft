@@ -43,6 +43,9 @@ package() {
 
     install -Dm755 -T target/release/wordcraft "$pkgdir/usr/bin/wordcraft"
     install -Dm755 -T target/release/wordcraft-cli "$pkgdir/usr/bin/wordcraft-cli"
+    # As packaging/linux/package.sh does: the release binaries carry their symbol tables
+    # (~90 MB between them), and a build host's makepkg may have stripping switched off.
+    strip --strip-unneeded "$pkgdir/usr/bin/wordcraft" "$pkgdir/usr/bin/wordcraft-cli"
 
     install -Dm644 packaging/linux/$app_id.desktop "$pkgdir/usr/share/applications/$app_id.desktop"
     install -Dm644 packaging/linux/$app_id.mime.xml "$pkgdir/usr/share/mime/packages/$app_id.xml"
