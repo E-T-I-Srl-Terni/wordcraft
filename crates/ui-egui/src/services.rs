@@ -30,4 +30,8 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+    /// Desktop: the file picker for files to attach to an AI Assistant message (any kind, several
+    /// at once); the files picked, none when cancelled. `None` leaves Attach files out of the
+    /// assistant's + menu.
+    pub pick_attachments: Option<Box<dyn Fn() -> Vec<std::path::PathBuf>>>,
 }
