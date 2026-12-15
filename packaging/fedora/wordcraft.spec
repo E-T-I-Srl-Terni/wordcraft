@@ -53,7 +53,8 @@ cargo build --release --locked -p wordcraft -p wordcraft-cli
 install -Dm755 -T target/release/wordcraft %{buildroot}%{_bindir}/wordcraft
 install -Dm755 -T target/release/wordcraft-cli %{buildroot}%{_bindir}/wordcraft-cli
 # As packaging/linux/package.sh does: the release binaries carry their symbol tables, and
-# debuginfo extraction is off for this package (%global debug_package above).
+# debuginfo extraction is switched off at the top of this spec. ( rpm 6's parser misreads a
+# percent-directive written inside a comment, so none is written here. )
 strip --strip-unneeded %{buildroot}%{_bindir}/wordcraft %{buildroot}%{_bindir}/wordcraft-cli
 
 install -Dm644 -T packaging/linux/ai.storyteller.wordcraft.desktop \
