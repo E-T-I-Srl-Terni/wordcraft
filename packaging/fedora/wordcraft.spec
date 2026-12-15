@@ -50,8 +50,11 @@ chat-completions server), with or without an API key.
 cargo build --release --locked -p wordcraft -p wordcraft-cli
 
 %install
-install -Dm755 -T target/release/wordcraft %{buildroot}%{_bindir}/wordcraft
-install -Dm755 -T target/release/wordcraft-cli %{buildroot}%{_bindir}/wordcraft-cli
+# cargo's target directory: the default `target`, or CARGO_TARGET_DIR when the build host sets
+# one (a container build may keep its artifacts between runs outside the build directory).
+: "${CARGO_TARGET_DIR:=target}"
+install -Dm755 -T "$CARGO_TARGET_DIR/release/wordcraft" %{buildroot}%{_bindir}/wordcraft
+install -Dm755 -T "$CARGO_TARGET_DIR/release/wordcraft-cli" %{buildroot}%{_bindir}/wordcraft-cli
 # As packaging/linux/package.sh does: the release binaries carry their symbol tables, and
 # debuginfo extraction is switched off at the top of this spec. ( rpm 6's parser misreads a
 # percent-directive written inside a comment, so none is written here. )
