@@ -22,3 +22,5 @@ packaging/arch/pkg/
 packaging/arch/usr/
 packaging/arch/wordcraft/
 packaging/arch/*.pkg.tar*
+# Package artifacts (packaging/fedora)
+packaging/fedora/*.rpm
