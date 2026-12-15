@@ -78,7 +78,7 @@ cp -R assets/app-icon/hicolor %{buildroot}%{_datadir}/icons/
 %{_datadir}/mime/packages/ai.storyteller.wordcraft.xml
 %{_datadir}/metainfo/ai.storyteller.wordcraft.metainfo.xml
 # The hicolor directory itself belongs to hicolor-icon-theme; only the app's icons are owned.
-%{_datadir}/icons/hicolor/*/apps/ai.storyteller.wordcraft.png
+%{_datadir}/icons/hicolor/*/apps/ai.storyteller.wordcraft.*
 
 # The caches the desktop, MIME and icon files land in, refreshed where the tools are there.
 %post
