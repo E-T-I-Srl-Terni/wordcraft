@@ -131,6 +131,10 @@ enum TextExtractionMode {
     Full,
     /// Raw ToUnicode CMap extraction ignoring `/ActualText` replacements.
     RawToUnicode,
+    /// Glyphs inside an artifact marked-content sequence.
+    Artifacts,
+    /// Glyphs inside a marked-content sequence associated with the structure tree.
+    Tagged,
 }
 
 /// Text of every page through hayro's interpreter (glyph → Unicode via ToUnicode / ActualText).
@@ -151,11 +155,17 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         interpret_page,
     };
     use hayro_syntax::Pdf;
+    struct MarkedText {
+        actual: Option<String>,
+        artifact: bool,
+        tagged: bool,
+    }
+
     struct Ex {
         text: String,
         actual: Vec<Option<String>>,
         begun: usize,
-        open: Vec<Option<String>>,
+        open: Vec<MarkedText>,
         mode: TextExtractionMode,
     }
     impl Device<'_> for Ex {
@@ -170,26 +180,30 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         /// Ignores transparency group entry during text extraction.
         fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
         /// Tracks opening of marked-content sequences for `/ActualText` resolution in full extraction mode.
-        fn begin_marked_content(&mut self, _: &[u8], _: Option<i32>) {
-            if self.mode == TextExtractionMode::Full {
-                self.open.push(self.actual.get(self.begun).cloned().flatten());
-                self.begun += 1;
-            }
+        fn begin_marked_content(&mut self, tag: &[u8], mcid: Option<i32>) {
+            self.open.push(MarkedText {
+                actual: self.actual.get(self.begun).cloned().flatten(),
+                artifact: tag == b"Artifact",
+                tagged: mcid.is_some(),
+            });
+            self.begun += 1;
         }
         /// Closes marked-content sequences when exiting `/ActualText` scope.
         fn end_marked_content(&mut self) {
-            if self.mode == TextExtractionMode::Full {
-                self.open.pop();
-            }
+            self.open.pop();
         }
         /// Consumes `/ActualText` if an active span is open, or appends the glyph's Unicode mapping.
         fn draw_glyph(&mut self, g: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, mode: &GlyphDrawMode) {
             if matches!(mode, GlyphDrawMode::Stroke(_)) {
                 return;
             }
-            if self.mode == TextExtractionMode::Full
-                && let Some(slot) = self.open.iter_mut().find_map(Option::as_mut)
+            let artifact = self.open.iter().any(|item| item.artifact);
+            if (self.mode == TextExtractionMode::Artifacts && !artifact)
+                || (self.mode == TextExtractionMode::Tagged && (artifact || !self.open.iter().any(|item| item.tagged)))
             {
+                return;
+            }
+            if let Some(slot) = self.open.iter_mut().find_map(|item| item.actual.as_mut()) {
                 if !slot.is_empty() {
                     self.text.push_str(&std::mem::take(slot));
                 }
@@ -199,7 +213,7 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
                 Some(hayro_cmap::BfString::Char(c)) => self.text.push(c),
                 Some(hayro_cmap::BfString::String(s)) => self.text.push_str(&s),
                 None => {
-                    if self.mode == TextExtractionMode::Full {
+                    if self.mode != TextExtractionMode::RawToUnicode {
                         self.text.push('\u{FFFD}');
                     }
                 }
@@ -219,7 +233,7 @@ fn extract_text_mode(bytes: &[u8], mode: TextExtractionMode) -> Vec<String> {
         .map(|page| {
             let mut ctx =
                 Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
-            let actual = if mode == TextExtractionMode::Full { actual_texts(page) } else { Vec::new() };
+            let actual = if mode == TextExtractionMode::RawToUnicode { Vec::new() } else { actual_texts(page) };
             let mut ex = Ex { text: String::new(), actual, begun: 0, open: Vec::new(), mode };
             interpret_page(page, &mut ctx, &mut ex);
             ex.text
@@ -1410,6 +1424,54 @@ fn decorative_pictures_are_artifacts_not_figures() {
     }
 }
 
+#[test]
+fn margin_line_numbers_are_drawn_without_entering_the_tag_tree() {
+    use hayro_syntax::object::{Array, Dict, Name};
+    use wordcraft_doc::section::LineNumbering;
+
+    fn paragraph_count(dict: &Dict<'_>) -> usize {
+        let is_paragraph = usize::from(dict.get::<Name<'_>>(b"S").is_some_and(|name| name.as_str() == "P"));
+        let children = if let Some(kids) = dict.get::<Array<'_>>(b"K") {
+            kids.iter::<Dict<'_>>().map(|kid| paragraph_count(&kid)).sum()
+        } else {
+            dict.get::<Dict<'_>>(b"K").map_or(0, |kid| paragraph_count(&kid))
+        };
+        is_paragraph + children
+    }
+
+    let mut doc = Document::from_text("Opening paragraph\nFollowing paragraph");
+    doc.last_section.line_numbers = Some(LineNumbering { start: 71, ..Default::default() });
+    let bytes = export(&doc, &PdfOptions { tagged: true, compress: false, ..Default::default() }).unwrap();
+    let artifacts = extract_text_mode(&bytes, TextExtractionMode::Artifacts).concat();
+    assert!(artifacts.contains("71") && artifacts.contains("72"), "both numbers draw as artifacts: {artifacts}");
+    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged).concat();
+    assert!(tagged.contains("Opening paragraph") && tagged.contains("Following paragraph"), "{tagged}");
+    assert!(!tagged.contains("71") && !tagged.contains("72"), "line numbers stay out of tagged text: {tagged}");
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let tree = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
+    assert_eq!(paragraph_count(&tree), doc.body.len(), "only the document's paragraphs enter the structure tree");
+}
+
+#[test]
+fn continued_footnote_notice_stays_in_tagged_text() {
+    let mut doc = Document::from_text(&"Body text line.\n".repeat(16));
+    let note = Paragraph::with_text(&"A long footnote that runs on and on. ".repeat(100), CharProps::default());
+    let id = doc.add_part(wordcraft_doc::PartKind::Footnote, vec![para_block(note)]);
+    doc.insert_object(
+        &wordcraft_doc::Pos::body(4, 4),
+        InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    let notice = Paragraph::with_text("Continued on the next page", CharProps::default());
+    doc.footnote_separators.continuation_notice = Some(vec![para_block(notice)]);
+
+    let bytes = export(&doc, &PdfOptions { tagged: true, ..Default::default() }).unwrap();
+    let tagged = extract_text_mode(&bytes, TextExtractionMode::Tagged);
+    assert!(tagged.iter().any(|page| page.contains("Continued on the next page")), "{tagged:?}");
+}
+
 /// #5534 review: a floating picture or text box in front of the text is drawn after the shaded
 /// paragraph below its anchor, so the shading doesn't cover it, but a tagged PDF still reads it
 /// (the picture's Figure, the box's paragraph) right after its anchor paragraph, not after the
@@ -2007,6 +2069,8 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
+        picture_link_at: HashMap::new(),
+        figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),
     };
     let (page, x, y) = ex.bookmark("target").unwrap();
@@ -3581,6 +3645,118 @@ fn pdf_inline_picture_links_use_the_drawn_rectangles() {
     assert_eq!(pdf_drawn_images(&without_links), drawn);
     let no_links = hayro_syntax::Pdf::new(without_links).unwrap();
     assert!(no_links.pages()[0].raw().get::<Array>(b"Annots").is_none_or(|a| a.iter::<Dict>().next().is_none()));
+}
+
+/// A linked inline picture's Link structure element holds the picture's Figure and the
+/// annotation's OBJR, so the link and the picture are read as one (#10017).
+#[test]
+fn a_linked_picture_figure_is_inside_its_link_element() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 90.,
+        h: 45.,
+        alt: "Test picture".into(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(p.len(), img, &CharProps { link: Some("https://example.com/picture".into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+
+    let bytes = export(&doc, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots").expect("page Annots");
+    let annot = annots.iter::<Dict>().next().expect("picture link annotation");
+    let annot_id = format!("{:?}", annot.obj_id().expect("indirect annotation"));
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap();
+    let tree = root.get::<Dict>(b"StructTreeRoot").expect("StructTreeRoot");
+
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Object<'a>> {
+        match (dict.get::<Array>(b"K"), dict.get::<Dict>(b"K")) {
+            (Some(k), _) => k.iter::<Object>().collect(),
+            (None, Some(d)) => vec![Object::Dict(d)],
+            _ => Vec::new(),
+        }
+    }
+    fn has_figure(dict: &Dict) -> bool {
+        kids(dict).into_iter().any(|o| match o {
+            Object::Dict(d) => d.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Figure") || has_figure(&d),
+            _ => false,
+        })
+    }
+    /// Each Link element: (its OBJR's annotation, whether a Figure is inside it).
+    fn links(dict: &Dict, out: &mut Vec<(Option<String>, bool)>) {
+        if dict.get::<Name>(b"S").is_some_and(|s| s.as_ref() == b"Link") {
+            let objr = kids(dict).into_iter().find_map(|o| match o {
+                Object::Dict(d) if d.get::<Name>(b"Type").is_some_and(|t| t.as_ref() == b"OBJR") => {
+                    d.get::<Dict>(b"Obj").and_then(|o| o.obj_id()).map(|id| format!("{id:?}"))
+                }
+                _ => None,
+            });
+            out.push((objr, has_figure(dict)));
+        }
+        for o in kids(dict) {
+            if let Object::Dict(d) = o {
+                links(&d, out);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    links(&tree, &mut found);
+    assert!(
+        found.iter().any(|(objr, figure)| objr.as_deref() == Some(annot_id.as_str()) && *figure),
+        "the picture's Link ({annot_id}) holds no Figure: {found:?}"
+    );
+    assert!(found.iter().all(|(_, figure)| *figure), "a Link holding only its annotation: {found:?}");
+}
+
+/// A floating picture's link becomes an annotation over the picture as drawn, as an inline
+/// picture's does (#10018).
+#[test]
+fn pdf_floating_picture_link_covers_the_drawn_picture() {
+    use hayro_syntax::object::{Array, Dict, String as PdfString};
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+
+    let mut doc = Document::new();
+    let media = doc.add_media(png(), "png");
+    let target = "https://example.com/floating-picture";
+    let mut p = Paragraph::with_text("Anchor", CharProps::default());
+    let img = InlineObject::Image {
+        media,
+        w: 120.0,
+        h: 60.0,
+        alt: "Test picture".into(),
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 200.0, y: 300.0, ..Default::default() },
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    p.insert_object(0, img, &CharProps { link: Some(target.into()), ..Default::default() }).unwrap();
+    doc.body = vec![para_block(p)];
+    let bytes = export(&doc, &PdfOptions::default()).unwrap();
+    let drawn = pdf_drawn_images(&bytes);
+    assert_eq!(drawn.len(), 1);
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let links: Vec<_> = pdf.pages()[0]
+        .raw()
+        .get::<Array>(b"Annots")
+        .into_iter()
+        .flat_map(|a| a.iter::<Dict>().collect::<Vec<_>>())
+        .map(|annot| {
+            let uri = annot.get::<Dict>(b"A").unwrap().get::<PdfString>(b"URI").unwrap();
+            let rect: Vec<_> = annot.get::<Array>(b"Rect").unwrap().iter::<f32>().map(f64::from).collect();
+            (String::from_utf8_lossy(uri.as_ref()).into_owned(), kurbo::Rect::new(rect[0], rect[1], rect[2], rect[3]))
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].0, target);
+    assert!(same_box(links[0].1, drawn[0].2), "{:?} {:?}", links[0], drawn[0]);
 }
 
 #[test]
